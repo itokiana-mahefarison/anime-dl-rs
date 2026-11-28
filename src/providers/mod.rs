@@ -26,6 +26,7 @@ pub struct EpisodeItem {
     pub url: String,
 }
 
+#[derive(Clone)]
 pub enum ProviderEnum {
     VoirAnime(VoirAnime),
     AnimeSama(AnimeSama),

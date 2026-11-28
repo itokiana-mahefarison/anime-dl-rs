@@ -10,10 +10,10 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use indicatif::ProgressBar;
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use ratatui::{backend::CrosstermBackend, Terminal};
-use std::{io, time::Duration};
-use tokio::sync::mpsc;
+use std::{io, sync::Arc, time::Duration};
+use tokio::sync::{mpsc, Semaphore};
 
 #[derive(Parser, Debug)]
 #[command(name = "anime-dl-rs", author, version, about = "High-performance Anime Downloader for voir-anime & anime-sama")]
@@ -43,6 +43,7 @@ fn parse_range(range_str: &str) -> Option<(usize, usize)> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let _ = anime_dl_rs::logger::init();
     let args = Args::parse();
     let app_temp = App::new();
 
@@ -56,7 +57,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             app_temp.config.provider
         };
         let provider = ProviderEnum::new(provider_type);
-        println!("Starting direct download mode with provider [{}] for URL: {}", provider.name(), url);
+        println!("Starting direct download mode (3 parallel downloads) with provider [{}] for URL: {}", provider.name(), url);
+        log::info!("Starting CLI direct download mode with provider [{}] for URL: {}", provider.name(), url);
         let downloader = Downloader::new(args.output);
 
         println!("Fetching episodes...");
@@ -73,6 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         };
         let mut episodes = provider.get_episodes(&target_url).await?;
         println!("Found {} total episodes.", episodes.len());
+        log::info!("Fetched {} episodes for {}", episodes.len(), target_url);
 
         // Apply episode range filter if provided
         if let Some(ref range_str) = args.range {
@@ -84,40 +87,85 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
 
-        let preferred = app_temp.config.preferred_players_for(provider_type);
-        for ep in episodes {
-            println!("Processing Episode {}: {}", ep.number, ep.title);
-            let iframes = match provider.get_player_iframes(&ep.url, preferred).await {
-                Ok(list) => list,
-                Err(e) => {
-                    eprintln!("Failed to find player iframe for episode {}: {}", ep.number, e);
-                    continue;
-                }
-            };
+        let preferred = app_temp.config.preferred_players_for(provider_type).clone();
+        let total_eps = episodes.len();
+        println!("Processing {} episode(s) (up to 3 in parallel)...", total_eps);
 
-            let mut downloaded = false;
-            for (idx, iframe) in iframes.iter().enumerate() {
-                println!("Trying player {}/{}...", idx + 1, iframes.len());
-                match provider.resolve_video_url(iframe).await {
-                    Ok(video_url) => {
-                        println!("Resolved video URL: {}", video_url);
-                        let pb = ProgressBar::new(0);
-                        match downloader.download_episode(&video_url, ep.number, pb).await {
-                            Ok(_) => {
-                                downloaded = true;
-                                break;
+        let semaphore = Arc::new(Semaphore::new(3));
+        let multi_progress = Arc::new(MultiProgress::new());
+        let mut handles = Vec::new();
+
+        for ep in episodes {
+            let sem = semaphore.clone();
+            let mp = multi_progress.clone();
+            let prov = provider.clone();
+            let dl = downloader.clone();
+            let pref = preferred.clone();
+
+            let handle = tokio::spawn(async move {
+                let _permit = match sem.acquire().await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        log::error!("Semaphore acquire error for episode {}: {}", ep.number, e);
+                        return;
+                    }
+                };
+
+                let pb = mp.add(ProgressBar::new(0));
+                pb.set_style(
+                    ProgressStyle::default_bar()
+                        .template("{spinner:.green} [{elapsed_precise}] [{bar:35.cyan/blue}] {bytes}/{total_bytes} ({eta}) {msg}")
+                        .unwrap_or_else(|_| ProgressStyle::default_bar())
+                        .progress_chars("#>-"),
+                );
+                pb.set_message(format!("Ep {:02}: resolving player...", ep.number));
+
+                let iframes = match prov.get_player_iframes(&ep.url, &pref).await {
+                    Ok(list) => list,
+                    Err(e) => {
+                        let err_msg = format!("Episode {:02} failed: {}", ep.number, e);
+                        log::error!("{}", err_msg);
+                        pb.finish_with_message(err_msg);
+                        return;
+                    }
+                };
+
+                let mut downloaded = false;
+                for (idx, iframe) in iframes.iter().enumerate() {
+                    pb.set_message(format!("Ep {:02}: trying player {}/{}...", ep.number, idx + 1, iframes.len()));
+                    match prov.resolve_video_url(iframe).await {
+                        Ok(video_url) => {
+                            match dl.download_episode(&video_url, ep.number, pb.clone()).await {
+                                Ok(_) => {
+                                    downloaded = true;
+                                    break;
+                                }
+                                Err(e) => {
+                                    log::warn!("Episode {:02}: player {} failed: {}", ep.number, idx + 1, e);
+                                }
                             }
-                            Err(e) => eprintln!("Player failed: {}", e),
+                        }
+                        Err(e) => {
+                            log::warn!("Episode {:02}: stream resolution failed for player {}: {}", ep.number, idx + 1, e);
                         }
                     }
-                    Err(e) => eprintln!("Failed to resolve video stream: {}", e),
                 }
-            }
 
-            if !downloaded {
-                eprintln!("Failed to download episode {} on all available players.", ep.number);
-            }
+                if !downloaded {
+                    let err_msg = format!("Episode {:02} failed on all available players.", ep.number);
+                    log::error!("{}", err_msg);
+                    pb.finish_with_message(err_msg);
+                }
+            });
+
+            handles.push(handle);
         }
+
+        for handle in handles {
+            let _ = handle.await;
+        }
+
+        println!("Download batch completed for {} episode(s). Check anime-dl.log for error details.", total_eps);
         return Ok(());
     }
 
@@ -242,10 +290,12 @@ async fn run_tui<B: ratatui::backend::Backend>(
                         }
                         KeyCode::Enter => {
                             if !app.search_query.is_empty() {
+                                log::info!("TUI: [{}] user searching for '{}'", provider.name(), app.search_query);
                                 app.status_message = format!("[{}] Searching for '{}'...", provider.name(), app.search_query);
                                 terminal.draw(|f| ui::draw(f, app))?;
                                 match provider.search(&app.search_query).await {
                                     Ok(results) => {
+                                        log::info!("TUI: [{}] found {} results for '{}'", provider.name(), results.len(), app.search_query);
                                         app.status_message = format!("Found {} results. Press Down/Enter to select.", results.len());
                                         app.search_results = results;
                                         app.selected_anime_index = 0;
@@ -254,6 +304,7 @@ async fn run_tui<B: ratatui::backend::Backend>(
                                         }
                                     }
                                     Err(e) => {
+                                        log::error!("TUI: [{}] search for '{}' failed: {}", provider.name(), app.search_query, e);
                                         app.status_message = format!("Search failed: {}", e);
                                     }
                                 }
@@ -451,35 +502,62 @@ async fn run_tui<B: ratatui::backend::Backend>(
                                 let downloader = Downloader::new("./downloads".to_string());
                                 let total = episodes_to_download.len();
 
-                                app.status_message = format!("Téléchargement de toute la liste ({} épisodes) lancé en arrière-plan...", total);
+                                app.status_message = format!("Téléchargement de {} épisodes (3 en parallèle) lancé...", total);
+                                log::info!("TUI: Starting batch download of {} episodes (3 parallel workers)", total);
 
                                 tokio::spawn(async move {
-                                    let mut success_count = 0;
-                                    for (idx, ep) in episodes_to_download.into_iter().enumerate() {
-                                        let prov = ProviderEnum::new(provider_type);
-                                        let _ = tx.send(DownloadProgress {
-                                            ep_number: ep.number,
-                                            title: format!("Episode {:02} ({}/{})", ep.number, idx + 1, total),
-                                            downloaded_bytes: 0,
-                                            total_bytes: 0,
-                                            percent: 0.0,
-                                            status: format!("Préparation épisode {}/{} (Ep {:02})...", idx + 1, total, ep.number),
-                                            is_finished: false,
-                                            error: None,
-                                        }).await;
+                                    let sem = Arc::new(Semaphore::new(3));
+                                    let success_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                                    let mut handles = Vec::new();
 
-                                        if download_episode_with_fallback(&prov, &downloader, &ep.url, ep.number, &preferred, Some(tx.clone())).await.is_ok() {
-                                            success_count += 1;
-                                        }
+                                    for (idx, ep) in episodes_to_download.into_iter().enumerate() {
+                                        let sem = sem.clone();
+                                        let prov = ProviderEnum::new(provider_type);
+                                        let dl = downloader.clone();
+                                        let pref = preferred.clone();
+                                        let tx = tx.clone();
+                                        let sc = success_count.clone();
+
+                                        let h = tokio::spawn(async move {
+                                            let _permit = match sem.acquire().await {
+                                                Ok(p) => p,
+                                                Err(e) => {
+                                                    log::error!("TUI batch: semaphore acquire failed: {}", e);
+                                                    return;
+                                                }
+                                            };
+
+                                            let _ = tx.send(DownloadProgress {
+                                                ep_number: ep.number,
+                                                title: format!("Episode {:02} ({}/{})", ep.number, idx + 1, total),
+                                                downloaded_bytes: 0,
+                                                total_bytes: 0,
+                                                percent: 0.0,
+                                                status: format!("Préparation épisode {}/{} (Ep {:02})...", idx + 1, total, ep.number),
+                                                is_finished: false,
+                                                error: None,
+                                            }).await;
+
+                                            if download_episode_with_fallback(&prov, &dl, &ep.url, ep.number, &pref, Some(tx.clone())).await.is_ok() {
+                                                sc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                            }
+                                        });
+
+                                        handles.push(h);
                                     }
 
+                                    for h in handles {
+                                        let _ = h.await;
+                                    }
+
+                                    let final_count = success_count.load(std::sync::atomic::Ordering::SeqCst);
                                     let _ = tx.send(DownloadProgress {
                                         ep_number: 0,
                                         title: "Batch Download".to_string(),
                                         downloaded_bytes: 0,
                                         total_bytes: 0,
                                         percent: 100.0,
-                                        status: format!("Téléchargement terminé : {}/{} épisodes réussis.", success_count, total),
+                                        status: format!("Téléchargement terminé : {}/{} épisodes réussis.", final_count, total),
                                         is_finished: true,
                                         error: None,
                                     }).await;
@@ -503,10 +581,13 @@ async fn download_episode_with_fallback(
     preferred_players: &[String],
     tx: Option<mpsc::Sender<DownloadProgress>>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    log::info!("Episode {:02}: fetching player iframes from {}", ep_num, ep_url);
     let iframes = prov.get_player_iframes(ep_url, preferred_players).await?;
+    log::info!("Episode {:02}: found {} candidate player iframes", ep_num, iframes.len());
     let mut last_error: Box<dyn std::error::Error + Send + Sync> = "No player iframe available".into();
 
     for (idx, iframe) in iframes.iter().enumerate() {
+        log::debug!("Episode {:02}: attempting player {}/{} ({})", ep_num, idx + 1, iframes.len(), iframe);
         if let Some(ref sender) = tx {
             let _ = sender.send(DownloadProgress {
                 ep_number: ep_num,
@@ -522,19 +603,26 @@ async fn download_episode_with_fallback(
 
         match prov.resolve_video_url(iframe).await {
             Ok(video_url) => {
+                log::debug!("Episode {:02}: resolved video url: {}", ep_num, video_url);
                 match downloader.download_episode_with_progress(&video_url, ep_num, tx.clone()).await {
-                    Ok(path) => return Ok(path),
+                    Ok(path) => {
+                        log::info!("Episode {:02}: successfully downloaded to {}", ep_num, path);
+                        return Ok(path);
+                    }
                     Err(e) => {
+                        log::warn!("Episode {:02}: player {} ({}) download error: {}", ep_num, idx + 1, iframe, e);
                         last_error = e;
                     }
                 }
             }
             Err(e) => {
+                log::warn!("Episode {:02}: failed to resolve video stream from iframe {}: {}", ep_num, iframe, e);
                 last_error = e;
             }
         }
     }
 
+    log::error!("Episode {:02}: failed on all {} player(s). Last error: {}", ep_num, iframes.len(), last_error);
     if let Some(ref sender) = tx {
         let _ = sender.send(DownloadProgress {
             ep_number: ep_num,

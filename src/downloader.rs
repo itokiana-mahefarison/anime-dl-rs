@@ -9,6 +9,7 @@ use tokio::sync::mpsc::Sender;
 
 use crate::app::DownloadProgress;
 
+#[derive(Clone)]
 pub struct Downloader {
     client: Client,
     pub output_dir: String,
@@ -477,12 +478,30 @@ impl Downloader {
 
         if Self::is_embed_player(url) || url.contains(".m3u8") {
             pb.set_message("Downloading via yt-dlp...");
-            match self.download_with_ytdlp(url, ep_num, None).await {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<DownloadProgress>(64);
+            let pb_clone = pb.clone();
+            let progress_task = tokio::spawn(async move {
+                while let Some(prog) = rx.recv().await {
+                    if prog.total_bytes > 0 {
+                        pb_clone.set_length(prog.total_bytes);
+                        pb_clone.set_position(prog.downloaded_bytes);
+                    }
+                    if !prog.status.is_empty() {
+                        pb_clone.set_message(prog.status);
+                    }
+                }
+            });
+
+            match self.download_with_ytdlp(url, ep_num, Some(tx)).await {
                 Ok(path) => {
+                    let _ = progress_task.await;
                     pb.finish_with_message(format!("Episode {} downloaded successfully with yt-dlp", ep_num));
+                    log::info!("Episode {} downloaded successfully with yt-dlp: {}", ep_num, path);
                     return Ok(path);
                 }
                 Err(e) => {
+                    let _ = progress_task.await;
+                    log::warn!("Episode {} yt-dlp failed: {}", ep_num, e);
                     if url.contains(".htm") || Self::is_embed_player(url) {
                         pb.finish_with_message(format!("Episode {} failed with yt-dlp: {}", ep_num, e));
                         return Err(e);
@@ -493,14 +512,18 @@ impl Downloader {
         }
 
         for attempt in 1..=self.max_retries {
+            log::info!("Episode {}: HTTP download attempt {}/{}", ep_num, attempt, self.max_retries);
             match self.try_download(url, &filename, &pb).await {
                 Ok(_) => {
                     pb.finish_with_message(format!("Episode {} downloaded successfully", ep_num));
+                    log::info!("Episode {} downloaded successfully via HTTP to {}", ep_num, filename);
                     return Ok(filename);
                 }
                 Err(e) => {
+                    log::warn!("Episode {} HTTP attempt {} failed: {}", ep_num, attempt, e);
                     if attempt == self.max_retries {
                         pb.finish_with_message(format!("Episode {} failed after {} attempts", ep_num, self.max_retries));
+                        log::error!("Episode {} failed completely after {} attempts: {}", ep_num, self.max_retries, e);
                         return Err(e);
                     }
                     tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;

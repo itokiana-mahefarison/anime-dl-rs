@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use crate::config::Language;
 use super::{AnimeItem, EpisodeItem, SeasonItem};
 
+#[derive(Clone)]
 pub struct AnimeSama {
     client: Client,
 }
