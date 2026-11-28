@@ -38,6 +38,7 @@ dependencies = [
  "clap",
  "crossterm",
  "indicatif",
+ "log",
  "ratatui",
  "regex",
  "reqwest",
