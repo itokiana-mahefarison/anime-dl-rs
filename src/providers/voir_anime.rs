@@ -5,6 +5,17 @@ use std::collections::HashSet;
 use crate::config::Language;
 use super::{AnimeItem, EpisodeItem, SeasonItem};
 
+pub fn is_anime_series_url(url: &str) -> bool {
+    let clean = url.trim_end_matches('/');
+    if let Some(pos) = clean.find("/anime/") {
+        let remainder = &clean[pos + "/anime/".len()..];
+        !remainder.is_empty() && !remainder.contains('/') && remainder != "feed"
+    } else {
+        false
+    }
+}
+
+#[derive(Clone)]
 pub struct VoirAnime {
     client: Client,
 }
@@ -22,19 +33,53 @@ impl VoirAnime {
         "voir-anime"
     }
 
-    pub fn parse_search_html(&self, html: &str) -> Vec<AnimeItem> {
+    pub fn parse_asp_search_html(&self, html: &str, default_lang: Language) -> Vec<AnimeItem> {
         let document = Html::parse_document(html);
-        let link_selector = Selector::parse("a").unwrap();
+        let link_selector = Selector::parse("a.asp_res_url, .asp_content h3 a, .item h3 a").unwrap();
 
         let mut results = Vec::new();
         let mut seen_urls = HashSet::new();
 
         for element in document.select(&link_selector) {
             if let Some(href) = element.value().attr("href") {
-                if href.contains("/anime/") && !seen_urls.contains(href) {
+                let clean_href = href.trim();
+                if is_anime_series_url(clean_href) && !seen_urls.contains(clean_href) {
+                    let title = element.text().collect::<Vec<_>>().join(" ").trim().to_string();
+                    if !title.is_empty() {
+                        let language = if clean_href.ends_with("-vf/") || clean_href.contains("-vf") || title.to_uppercase().contains("VF") {
+                            Language::VF
+                        } else {
+                            default_lang
+                        };
+
+                        results.push(AnimeItem {
+                            title,
+                            url: clean_href.to_string(),
+                            language,
+                        });
+                        seen_urls.insert(clean_href.to_string());
+                    }
+                }
+            }
+        }
+
+        results
+    }
+
+    pub fn parse_search_html(&self, html: &str) -> Vec<AnimeItem> {
+        let document = Html::parse_document(html);
+        let link_selector = Selector::parse(".post-title a, h3.h4 a, .tab-summary h3 a, .c-tabs-item__content a, a").unwrap();
+
+        let mut results = Vec::new();
+        let mut seen_urls = HashSet::new();
+
+        for element in document.select(&link_selector) {
+            if let Some(href) = element.value().attr("href") {
+                let clean_href = href.trim();
+                if is_anime_series_url(clean_href) && !seen_urls.contains(clean_href) {
                     let title = element.text().collect::<Vec<_>>().join(" ").trim().to_string();
                     if !title.is_empty() && title.len() > 2 {
-                        let language = if href.ends_with("-vf/") || href.contains("-vf-") || title.to_uppercase().contains("VF") {
+                        let language = if clean_href.ends_with("-vf/") || clean_href.contains("-vf-") || clean_href.contains("-vf/") || title.to_uppercase().contains("VF") {
                             Language::VF
                         } else {
                             Language::VOSTFR
@@ -42,10 +87,10 @@ impl VoirAnime {
 
                         results.push(AnimeItem {
                             title,
-                            url: href.to_string(),
+                            url: clean_href.to_string(),
                             language,
                         });
-                        seen_urls.insert(href.to_string());
+                        seen_urls.insert(clean_href.to_string());
                     }
                 }
             }
@@ -102,9 +147,99 @@ impl VoirAnime {
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<AnimeItem>, Box<dyn std::error::Error + Send + Sync>> {
-        let search_url = format!("https://voiranime.cx/?s={}&post_type=wp-manga", urlencoding::encode(query));
-        let resp = self.client.get(&search_url).send().await?.text().await?;
-        Ok(self.parse_search_html(&resp))
+        let q = query.trim();
+        log::info!("VoirAnime: search query '{}'", q);
+
+        // 1. Direct URL provided
+        if q.starts_with("http") {
+            let lang = if q.ends_with("-vf/") || q.contains("-vf-") || q.contains("/vf") {
+                Language::VF
+            } else {
+                Language::VOSTFR
+            };
+            let slug = q.trim_end_matches('/').rsplit('/').next().unwrap_or("anime");
+            let title = slug.replace('-', " ");
+            log::info!("VoirAnime: direct URL provided: {} (title: {})", q, title);
+            return Ok(vec![AnimeItem {
+                title,
+                url: q.to_string(),
+                language: lang,
+            }]);
+        }
+
+        let mut results = Vec::new();
+        let mut seen_urls = HashSet::new();
+
+        // 2. Primary: AJAX Search Pro (asid=3 for VOSTFR, asid=2 for VF)
+        for (asid, fallback_lang) in [(3, Language::VOSTFR), (2, Language::VF)] {
+            let asid_str = asid.to_string();
+            let inst_str = format!("{}_1", asid);
+            let params = [
+                ("action", "ajaxsearchpro_search"),
+                ("aspp", q),
+                ("asid", &asid_str),
+                ("asp_inst_id", &inst_str),
+                ("options", "aspf[vf__1]=vf&asp_gen[]=excerpt&asp_gen[]=content&asp_gen[]=title&filters_initial=1&filters_changed=0&qtranslate_lang=0&current_page_id=73729"),
+            ];
+
+            match self.client
+                .post("https://voiranime.cx/wp-admin/admin-ajax.php")
+                .header("Referer", "https://voiranime.cx/")
+                .header("X-Requested-With", "XMLHttpRequest")
+                .form(&params)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(html) = resp.text().await {
+                        let items = self.parse_asp_search_html(&html, fallback_lang);
+                        log::debug!("VoirAnime: ASP (asid={}) returned {} items", asid, items.len());
+                        for item in items {
+                            if !seen_urls.contains(&item.url) {
+                                seen_urls.insert(item.url.clone());
+                                results.push(item);
+                            }
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    log::warn!("VoirAnime: ASP (asid={}) request returned HTTP {}", asid, resp.status());
+                }
+                Err(e) => {
+                    log::warn!("VoirAnime: ASP (asid={}) search failed: {}", asid, e);
+                }
+            }
+        }
+
+        // 3. Fallback: standard WP-Manga search URL
+        if results.is_empty() {
+            log::info!("VoirAnime: falling back to standard search URL for '{}'", q);
+            let search_url = format!("https://voiranime.cx/?s={}&post_type=wp-manga", urlencoding::encode(q));
+            match self.client.get(&search_url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(html) = resp.text().await {
+                        let items = self.parse_search_html(&html);
+                        log::debug!("VoirAnime: standard search returned {} items", items.len());
+                        for item in items {
+                            if !seen_urls.contains(&item.url) {
+                                seen_urls.insert(item.url.clone());
+                                results.push(item);
+                            }
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    log::warn!("VoirAnime: standard search returned HTTP {}", resp.status());
+                }
+                Err(e) => {
+                    log::error!("VoirAnime: standard search request failed: {}", e);
+                    return Err(e.into());
+                }
+            }
+        }
+
+        log::info!("VoirAnime: returning {} total search results for '{}'", results.len(), q);
+        Ok(results)
     }
 
     pub async fn get_seasons(&self, anime_url: &str) -> Result<Vec<SeasonItem>, Box<dyn std::error::Error + Send + Sync>> {
@@ -204,5 +339,62 @@ impl VoirAnime {
         }
 
         Ok(iframe_url.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_anime_series_url() {
+        assert!(is_anime_series_url("https://voiranime.cx/anime/one-piece/"));
+        assert!(is_anime_series_url("https://voiranime.cx/anime/solo-leveling-vf/"));
+        assert!(is_anime_series_url("https://voiranime.cx/anime/naruto"));
+
+        // Episode URLs must be rejected
+        assert!(!is_anime_series_url("https://voiranime.cx/anime/one-piece/special-vostfr-one-piece/"));
+        assert!(!is_anime_series_url("https://voiranime.cx/anime/one-piece-kai/one-piece-127-vostfr-1001-1015/"));
+
+        // Feed & non-anime URLs must be rejected
+        assert!(!is_anime_series_url("https://voiranime.cx/anime/feed/"));
+        assert!(!is_anime_series_url("https://voiranime.cx/anime-genre/action/"));
+    }
+
+    #[test]
+    fn test_parse_asp_search_html() {
+        let scraper = VoirAnime::new();
+        let sample_html = r#"
+            <div id="asp-res-1343" class="item asp_r_wp-manga">
+                <div class="asp_content">
+                    <h3><a class="asp_res_url" href="https://voiranime.cx/anime/one-piece/">One Piece</a></h3>
+                </div>
+            </div>
+            <div id="asp-res-1344" class="item asp_r_wp-manga">
+                <div class="asp_content">
+                    <h3><a class="asp_res_url" href="https://voiranime.cx/anime/one-piece-vf/">One Piece (VF)</a></h3>
+                </div>
+            </div>
+            <div id="asp-res-1345" class="item asp_r_wp-manga">
+                <div class="asp_content">
+                    <h3><a class="asp_res_url" href="https://voiranime.cx/anime/one-piece/episode-01/">Episode 1</a></h3>
+                </div>
+            </div>
+        "#;
+
+        let results = scraper.parse_asp_search_html(sample_html, Language::VOSTFR);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].title, "One Piece");
+        assert_eq!(results[0].language, Language::VOSTFR);
+        assert_eq!(results[1].title, "One Piece (VF)");
+        assert_eq!(results[1].language, Language::VF);
+    }
+
+    #[test]
+    fn test_extract_episode_number() {
+        let scraper = VoirAnime::new();
+        assert_eq!(scraper.extract_episode_number("Episode 12"), Some(12));
+        assert_eq!(scraper.extract_episode_number("ep-05-vostfr"), Some(5));
+        assert_eq!(scraper.extract_episode_number("solo-leveling-2-13-vf"), Some(13));
     }
 }

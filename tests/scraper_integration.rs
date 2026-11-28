@@ -9,6 +9,13 @@ async fn test_live_search_voir_anime() {
         Ok(results) => {
             println!("Live search returned {} results.", results.len());
             assert!(!results.is_empty(), "Search should return results for a popular anime");
+            let has_vostfr = results.iter().any(|r| r.language == anime_dl_rs::config::Language::VOSTFR);
+            let has_vf = results.iter().any(|r| r.language == anime_dl_rs::config::Language::VF);
+            assert!(has_vostfr, "One Piece should have VOSTFR in search results");
+            assert!(has_vf, "One Piece should have VF in search results");
+            for item in &results {
+                assert!(anime_dl_rs::providers::voir_anime::is_anime_series_url(&item.url), "Url should be anime root: {}", item.url);
+            }
         }
         Err(e) => {
             eprintln!("Live search network error (skipped): {}", e);
