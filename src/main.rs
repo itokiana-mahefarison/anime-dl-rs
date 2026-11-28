@@ -26,6 +26,9 @@ struct Args {
 
     #[arg(short, long, help = "Episode range to download (e.g. '1-12', '5', '5-', '-10')")]
     range: Option<String>,
+
+    #[arg(short = 'c', long = "concurrent", help = "Number of parallel downloads (defaults to config)")]
+    concurrent: Option<usize>,
 }
 
 fn parse_range(range_str: &str) -> Option<(usize, usize)> {
@@ -56,9 +59,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         } else {
             app_temp.config.provider
         };
+        let concurrent = args.concurrent.unwrap_or(app_temp.config.max_concurrent_downloads).clamp(1, 10);
         let provider = ProviderEnum::new(provider_type);
-        println!("Starting direct download mode (3 parallel downloads) with provider [{}] for URL: {}", provider.name(), url);
-        log::info!("Starting CLI direct download mode with provider [{}] for URL: {}", provider.name(), url);
+        println!("Starting direct download mode ({} parallel downloads) with provider [{}] for URL: {}", concurrent, provider.name(), url);
+        log::info!("Starting CLI direct download mode ({} workers) with provider [{}] for URL: {}", concurrent, provider.name(), url);
         let downloader = Downloader::new(args.output);
 
         println!("Fetching episodes...");
@@ -89,9 +93,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         let preferred = app_temp.config.preferred_players_for(provider_type).clone();
         let total_eps = episodes.len();
-        println!("Processing {} episode(s) (up to 3 in parallel)...", total_eps);
+        println!("Processing {} episode(s) (up to {} in parallel)...", total_eps, concurrent);
 
-        let semaphore = Arc::new(Semaphore::new(3));
+        let semaphore = Arc::new(Semaphore::new(concurrent));
         let multi_progress = Arc::new(MultiProgress::new());
         let mut handles = Vec::new();
 
@@ -247,12 +251,28 @@ async fn run_tui<B: ratatui::backend::Backend>(
                             let prov = app.get_active_provider();
                             app.status_message = format!("Switched provider to: [{}]", prov.name());
                         }
-                        KeyCode::Char('l') => {
-                            app.config.default_language = match app.config.default_language {
-                                config::Language::VOSTFR => config::Language::VF,
-                                config::Language::VF => config::Language::VOSTFR,
+                        KeyCode::Left | KeyCode::Char('[') => {
+                            if app.config.max_concurrent_downloads > 1 {
+                                app.config.max_concurrent_downloads -= 1;
+                                let _ = app.config.save();
+                                app.status_message = format!("Parallel downloads set to: {}", app.config.max_concurrent_downloads);
+                            }
+                        }
+                        KeyCode::Right | KeyCode::Char(']') => {
+                            if app.config.max_concurrent_downloads < 10 {
+                                app.config.max_concurrent_downloads += 1;
+                                let _ = app.config.save();
+                                app.status_message = format!("Parallel downloads set to: {}", app.config.max_concurrent_downloads);
+                            }
+                        }
+                        KeyCode::Char('c') => {
+                            app.config.max_concurrent_downloads = if app.config.max_concurrent_downloads >= 5 {
+                                1
+                            } else {
+                                app.config.max_concurrent_downloads + 1
                             };
                             let _ = app.config.save();
+                            app.status_message = format!("Parallel downloads set to: {}", app.config.max_concurrent_downloads);
                         }
                         KeyCode::Up => {
                             app.move_settings_cursor_up();
@@ -502,11 +522,12 @@ async fn run_tui<B: ratatui::backend::Backend>(
                                 let downloader = Downloader::new("./downloads".to_string());
                                 let total = episodes_to_download.len();
 
-                                app.status_message = format!("Téléchargement de {} épisodes (3 en parallèle) lancé...", total);
-                                log::info!("TUI: Starting batch download of {} episodes (3 parallel workers)", total);
+                                let concurrent = app.config.max_concurrent_downloads.clamp(1, 10);
+                                app.status_message = format!("Téléchargement de {} épisodes ({} en parallèle) lancé...", total, concurrent);
+                                log::info!("TUI: Starting batch download of {} episodes ({} parallel workers)", total, concurrent);
 
                                 tokio::spawn(async move {
-                                    let sem = Arc::new(Semaphore::new(3));
+                                    let sem = Arc::new(Semaphore::new(concurrent));
                                     let success_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                                     let mut handles = Vec::new();
 

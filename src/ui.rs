@@ -116,13 +116,13 @@ fn draw_header_tabs(f: &mut Frame, app: &App, area: Rect) {
         crate::config::ProviderType::VoirAnime => "voir-anime",
         crate::config::ProviderType::AnimeSama => "anime-sama",
     };
-    let lang_str = format!("{:?}", app.config.default_language);
+    let parallel_str = format!("{} workers", app.config.max_concurrent_downloads);
 
     let meta_info = Line::from(vec![
         Span::styled("● ", Style::default().fg(Color::Green)),
         Span::styled(provider_name, Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
         Span::raw(" │ "),
-        Span::styled(lang_str, Style::default().fg(Color::Yellow)),
+        Span::styled(parallel_str, Style::default().fg(Color::Yellow)),
         Span::raw(" │ "),
         Span::styled("./downloads", Style::default().fg(Color::Gray)),
     ]);
@@ -283,8 +283,8 @@ fn draw_welcome_card(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(provider_name, Style::default().fg(Color::White)),
         ]),
         Line::from(vec![
-            Span::styled("Language   : ", Style::default().fg(Color::Cyan)),
-            Span::styled(format!("{:?}", app.config.default_language), Style::default().fg(Color::Yellow)),
+            Span::styled("Parallel   : ", Style::default().fg(Color::Cyan)),
+            Span::styled(format!("{} concurrent downloads", app.config.max_concurrent_downloads), Style::default().fg(Color::Yellow)),
         ]),
         Line::from(vec![
             Span::styled("Players    : ", Style::default().fg(Color::Cyan)),
@@ -539,14 +539,14 @@ fn draw_settings_view(f: &mut Frame, app: &App, area: Rect) {
     .block(Block::default().borders(Borders::BOTTOM).border_style(Style::default().fg(Color::DarkGray)));
     f.render_widget(prov_para, chunks[0]);
 
-    // Language row
-    let lang_para = Paragraph::new(Line::from(vec![
-        Span::styled("Default Audio  : ", Style::default().fg(Color::Cyan)),
-        Span::styled(format!("{:?}", app.config.default_language), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Span::styled(" (Press 'l' to toggle VOSTFR / VF)", Style::default().fg(Color::DarkGray)),
+    // Parallel downloads row
+    let parallel_para = Paragraph::new(Line::from(vec![
+        Span::styled("Parallel Downloads : ", Style::default().fg(Color::Cyan)),
+        Span::styled(format!("◀ {} ▶", app.config.max_concurrent_downloads), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Span::styled(" (Press Left/Right, [/] or 'c' to adjust [1-10])", Style::default().fg(Color::DarkGray)),
     ]))
     .block(Block::default().borders(Borders::BOTTOM).border_style(Style::default().fg(Color::DarkGray)));
-    f.render_widget(lang_para, chunks[1]);
+    f.render_widget(parallel_para, chunks[1]);
 
     // Preferred players list
     let current_players = app.config.current_preferred_players();
@@ -633,7 +633,7 @@ fn draw_footer_keybindings(f: &mut Frame, app: &App, area: Rect) {
             key_pill("Up/Down", "Select"),
             key_pill("+/-", "Reorder Player"),
             key_pill("p", "Provider"),
-            key_pill("l", "Toggle Lang"),
+            key_pill("◄/►", "Parallel DL"),
             key_pill("Ctrl+S/Esc", "Close"),
         ],
     };

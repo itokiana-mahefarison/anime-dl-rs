@@ -47,26 +47,34 @@ pub fn default_anime_sama_players() -> Vec<String> {
     ]
 }
 
+pub fn default_parallel_downloads() -> usize {
+    3
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
-    pub default_language: Language,
     pub provider: ProviderType,
+    #[serde(default = "default_parallel_downloads")]
+    pub max_concurrent_downloads: usize,
     #[serde(default = "default_voir_anime_players")]
     pub voir_anime_players: Vec<String>,
     #[serde(default = "default_anime_sama_players")]
     pub anime_sama_players: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_players: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_language: Option<Language>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            default_language: Language::VOSTFR,
             provider: ProviderType::VoirAnime,
+            max_concurrent_downloads: default_parallel_downloads(),
             voir_anime_players: default_voir_anime_players(),
             anime_sama_players: default_anime_sama_players(),
             preferred_players: None,
+            default_language: None,
         }
     }
 }
@@ -139,7 +147,7 @@ mod tests {
     #[test]
     fn test_default_config() {
         let config = Config::default();
-        assert_eq!(config.default_language, Language::VOSTFR);
+        assert_eq!(config.max_concurrent_downloads, 3);
         assert_eq!(config.voir_anime_players.len(), 4);
         assert_eq!(config.voir_anime_players[0], "Stape");
         assert_eq!(config.anime_sama_players.len(), 7);
@@ -164,17 +172,19 @@ mod tests {
     #[test]
     fn test_config_serialization() {
         let config = Config {
-            default_language: Language::VF,
             provider: ProviderType::AnimeSama,
+            max_concurrent_downloads: 4,
             voir_anime_players: vec!["VOE".to_string(), "MOON".to_string()],
             anime_sama_players: vec!["Vidmoly".to_string(), "Sibnet".to_string()],
             preferred_players: None,
+            default_language: None,
         };
 
         let json = serde_json::to_string(&config).unwrap();
         let deserialized: Config = serde_json::from_str(&json).unwrap();
 
         assert_eq!(config, deserialized);
+        assert_eq!(deserialized.max_concurrent_downloads, 4);
     }
 
     #[test]
@@ -194,5 +204,6 @@ mod tests {
 
         assert_eq!(config.voir_anime_players, vec!["CustomStape", "CustomVOE"]);
         assert_eq!(config.anime_sama_players, default_anime_sama_players());
+        assert_eq!(config.max_concurrent_downloads, 3);
     }
 }
